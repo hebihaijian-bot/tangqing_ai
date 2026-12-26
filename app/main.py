@@ -1,13 +1,23 @@
-"""FastAPI 应用入口（Phase 1：健康检查与基础设施探针）。"""
+"""FastAPI 应用入口（健康检查 + 知识库管理 + RAG 接口）。"""
 
 from fastapi import FastAPI
-from qdrant_client import QdrantClient
+from fastapi.middleware.cors import CORSMiddleware
 from sqlalchemy import create_engine, text
 
+from app.api.routes import router as api_router
 from app.config import get_settings
+from app.rag.ingestion import get_qdrant_client
 
 settings = get_settings()
-app = FastAPI(title=settings.app_name, version="0.1.0")
+app = FastAPI(title=settings.app_name, version="0.2.0")
+
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["*"],
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+app.include_router(api_router)
 
 
 @app.get("/api/health")
@@ -27,8 +37,7 @@ def health_check() -> dict:
     qdrant_collections: list[str] = []
     qdrant_detail = ""
     try:
-        # 局域网/本地 Qdrant 跳过系统 HTTP 代理（防止 httpx 不识别 192.168.* 通配符导致超时）
-        client = QdrantClient(url=settings.qdrant_url, timeout=5.0, trust_env=False)
+        client = get_qdrant_client(settings)
         qdrant_collections = [c.name for c in client.get_collections().collections]
         qdrant_ok = True
         qdrant_detail = "connected"
