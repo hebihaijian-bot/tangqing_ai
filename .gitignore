@@ -1,0 +1,39 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.Python
+.venv/
+venv/
+env/
+ENV/
+build/
+dist/
+*.egg-info/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Secrets & Environment (NEVER commit real keys!)
+.env
+.env.local
+.env.*.local
+*.pem
+*.key
+
+# Local Data & Persistence
+storage/
+qdrant_data/
+pg_data/
+*.db
+*.sqlite
+*.sqlite3
+logs/
+*.log
+
+# IDE & OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
