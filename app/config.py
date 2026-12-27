@@ -4,6 +4,7 @@ from functools import lru_cache
 from pathlib import Path
 from typing import Literal
 
+from pydantic import Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
@@ -49,6 +50,12 @@ class Settings(BaseSettings):
     rerank_base_url: str = "https://api.siliconflow.cn/v1/rerank"
     rerank_model: str = "BAAI/bge-reranker-v2-m3"
 
+    # Knowledge base path & chunking config
+    kb_docs_dir_path: str = Field(default="data/kb_docs", validation_alias="KB_DOCS_DIR")
+    rag_chunk_max_chars: int = 340
+    rag_chunk_min_warn_chars: int = 60
+    rag_chunk_max_warn_chars: int = 800
+
     # Governance thresholds
     rag_top_k_dense: int = 12
     rag_top_k_bm25: int = 12
@@ -59,11 +66,18 @@ class Settings(BaseSettings):
 
     @property
     def kb_docs_dir(self) -> Path:
-        return PROJECT_ROOT / "data" / "kb_docs"
+        raw = Path(self.kb_docs_dir_path)
+        return raw if raw.is_absolute() else (PROJECT_ROOT / raw)
 
     @property
     def storage_dir(self) -> Path:
         path = PROJECT_ROOT / "storage"
+        path.mkdir(parents=True, exist_ok=True)
+        return path
+
+    @property
+    def traces_dir(self) -> Path:
+        path = self.storage_dir / "traces"
         path.mkdir(parents=True, exist_ok=True)
         return path
 

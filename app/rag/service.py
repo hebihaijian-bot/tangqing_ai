@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import json
 import re
 import time
 from dataclasses import dataclass, field
+from datetime import datetime
 from typing import Literal, Optional
 
 from app.config import Settings, get_settings
@@ -241,13 +243,15 @@ class RAGService:
                 "1. 该内容属于更高密级（如督导受控或总部机密政策），当前账号无权查阅；\n"
                 "2. 知识库尚未收录该主题，请核对关键词或联系总部营运补充文档。"
             )
-            return RAGAnswerResult(
+            refusal_res = RAGAnswerResult(
                 answer=refusal_msg,
                 refused=True,
                 retrieval=retrieval,
                 citations=[],
                 total_tokens=0,
             )
+            self._persist_query_trace(user=user, query=query, result=refusal_res)
+            return refusal_res
 
         context_text, citations = self.build_context_and_citations(
             retrieval.chunks, use_parent=(mode == "hybrid")
@@ -279,10 +283,36 @@ class RAGService:
             )
         )
 
-        return RAGAnswerResult(
+        res = RAGAnswerResult(
             answer=llm_resp.content,
             refused=llm_refused,
             retrieval=retrieval,
             citations=[] if llm_refused else citations,
             total_tokens=llm_resp.total_tokens,
         )
+        self._persist_query_trace(user=user, query=query, result=res)
+        return res
+
+    def _persist_query_trace(
+        self,
+        user: UserContext,
+        query: str,
+        result: RAGAnswerResult,
+    ) -> None:
+        """将每次 RAG 查询的完整执行轨迹追加写入 storage/traces/query_traces.jsonl。"""
+        log_path = self.settings.traces_dir / "query_traces.jsonl"
+        entry = {
+            "timestamp": datetime.now().isoformat(timespec="seconds"),
+            "user_role": user.role.value,
+            "allowed_levels": user.allowed_access_levels,
+            "query": query,
+            "effective_query": result.retrieval.effective_query,
+            "rewritten": result.retrieval.rewritten,
+            "refused": result.refused,
+            "top_score": result.retrieval.top_score,
+            "total_tokens": result.total_tokens,
+            "citations_count": len(result.citations),
+            "traces": [t.model_dump() for t in result.retrieval.traces],
+        }
+        with log_path.open("a", encoding="utf-8") as f:
+            f.write(json.dumps(entry, ensure_ascii=False) + "\n")

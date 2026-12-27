@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import tempfile
 from pathlib import Path
 from typing import Literal, Optional
@@ -9,6 +10,7 @@ from typing import Literal, Optional
 from fastapi import APIRouter, File, Form, HTTPException, UploadFile
 from pydantic import BaseModel, Field
 
+from app.config import get_settings
 from app.rag.ingestion import KBIngestionPipeline
 from app.rag.service import RAGService
 from app.schemas import AccessLevel, PRESET_USERS, UserRole
@@ -29,6 +31,38 @@ def list_kb_documents() -> dict:
     pipeline = KBIngestionPipeline()
     docs = pipeline.list_documents()
     return {"total": len(docs), "documents": docs}
+
+
+@router.get("/kb/chunks")
+def list_kb_chunks(
+    doc_id: Optional[str] = None,
+    version: Optional[str] = None,
+) -> dict:
+    """按文档与 chunk_index 顺序查看切片详情（含切割规则、子/父字数与重叠度）。"""
+    pipeline = KBIngestionPipeline()
+    chunks = pipeline.list_chunks(doc_id=doc_id, version=version)
+    return {"total": len(chunks), "chunks": chunks}
+
+
+@router.get("/kb/traces")
+def get_kb_traces(limit: int = 20) -> dict:
+    """返回最近一次入库切割 Trace 报告 + 最近 N 条 RAG 查询 Trace 记录。"""
+    settings = get_settings()
+    pipeline = KBIngestionPipeline(settings=settings)
+    ingest_trace = pipeline.get_latest_ingest_trace()
+
+    query_traces: list[dict] = []
+    qlog = settings.traces_dir / "query_traces.jsonl"
+    if qlog.exists():
+        lines = [ln for ln in qlog.read_text(encoding="utf-8").splitlines() if ln.strip()]
+        for ln in lines[-limit:]:
+            query_traces.append(json.loads(ln))
+        query_traces.reverse()
+
+    return {
+        "latest_ingest_trace": ingest_trace,
+        "recent_query_traces": query_traces,
+    }
 
 
 @router.post("/kb/rebuild")

@@ -1,19 +1,20 @@
-"""知识库文档解析、结构化父子分块、版本治理与 Qdrant + BM25 双索引入库。
+"""知识库文档解析、结构化父子分块、版本治理、入库 Trace 与 Qdrant + BM25 双索引入库。
 
-核心工程亮点：
-1. YAML Frontmatter 元数据提取（doc_id / version / effective_date / is_latest / access_level）。
-2. 结构化父子分块（Parent-Child）：按二级标题保留完整章节与 Markdown 表格作为 Parent，
-   再切分细粒度 Child 用于高精度检索，命中后把完整 Parent 喂给大模型。
-3. 版本治理：同 doc_id 新版本入库时，自动将旧版切片的 is_latest 置为 False（防新旧文档打架）。
-4. 同步维护 Qdrant 向量索引（带 Payload 索引加速前置过滤）+ 本地 BM25 中文分词索引。
+新手阅读顺序（从配置到入库一条线）：
+1. 路径与数据库连接来源：app/config.py（读取 .env 中的 KB_DOCS_DIR、QDRANT_URL、RAG_CHUNK_MAX_CHARS）
+2. 切割核心函数：split_sections_parent_child()（决定文档如何按章节、段落、表格切成父子块）
+3. 入库主流程：KBIngestionPipeline.ingest_file() / ingest_directory()
+4. 切割可观测报告：每次入库自动落盘至 storage/traces/ingest_latest.json
 """
 
 from __future__ import annotations
 
 import json
 import re
+import time
 import uuid
 from dataclasses import asdict, dataclass
+from datetime import datetime
 from pathlib import Path
 from typing import Any, Optional
 
@@ -54,14 +55,31 @@ def tokenize_zh_en(text: str) -> list[str]:
     """中英文混合分词：保留精确 SKU/报错码/门店编码（如 SKU-LM01, E03, ZZ-001）+ jieba 搜索分词。"""
     codes = [m.group(0).lower() for m in _CODE_PATTERN.finditer(text)]
     words = [w.strip().lower() for w in jieba.lcut_for_search(text) if w.strip()]
-    # 过滤纯标点
     clean_words = [w for w in words if re.search(r"[\u4e00-\u9fffA-Za-z0-9]", w)]
     return clean_words + codes
 
 
 @dataclass
+class ChunkPiece:
+    """切割阶段产出的单条父子切片（带可观测诊断信息）。"""
+
+    section: str
+    content: str
+    parent_content: str
+    chunk_rule: str  # paragraph_single / paragraph_merge / table_intact / table_split_with_header
+    overlap_chars: int = 0  # 普通父子切分为 0；超长表续表头时为表头字符数
+
+
+@dataclass
 class KBChunkRecord:
+    """最终写入 Qdrant Payload 与本地 BM25 索引的完整切片记录。"""
+
     chunk_id: str
+    chunk_index: int          # 文档内顺序编号（0, 1, 2...）
+    chunk_rule: str           # 切割规则标记（一眼看出怎么切的）
+    child_chars: int          # 子切片字数（质检是否切过大/过碎）
+    parent_chars: int         # 完整父章节字数
+    overlap_chars: int        # 重叠字数（普通父子块为 0，续表头表格为表头字数）
     doc_id: str
     doc_title: str
     section: str
@@ -118,17 +136,22 @@ def split_sections_parent_child(
     body: str,
     doc_title: str,
     child_max_chars: int = 340,
-) -> list[tuple[str, str, str]]:
-    """结构化父子分块：返回 [(section_title, child_text, parent_text), ...]。
+) -> list[ChunkPiece]:
+    """【核心切割函数】结构化父子分块（Parent-Child Chunking）。
 
-    关键保护：Markdown 表格块（连续以 `|` 开头的行）绝不被拦腰截断，确保行列对齐。
+    具体切割逻辑（4 条规则）：
+    1. 先按二级标题 `## ` 拆成完整章节 -> 作为 Parent（父块，命中后完整喂给大模型）。
+    2. 每个章节内再按空行拆成自然段落或 Markdown 表格块。
+    3. 遇到 Markdown 表格（以 `|` 开头）：
+       - 长度 <= 2 * child_max_chars 或 <= 4 行：整表保护不拆分（规则：table_intact）。
+       - 超长表格：按行分组拆分，且每块自动续上表头两行（规则：table_split_with_header，记录 overlap_chars=表头字数）。
+    4. 普通文字段落：按 child_max_chars 上限尽量合并相邻短段落（paragraph_merge / paragraph_single），
+       不在句子中间硬切，也不做生硬字数重叠（因父块已保留完整章节上下文）。
     """
-    # 按二级标题 `## ` 切分父章节
     parts = re.split(r"(?m)^##\s+", body)
     sections: list[tuple[str, str]] = []
 
     if parts[0].strip():
-        # 去除一级标题重复行
         intro = re.sub(r"(?m)^#\s+.*$", "", parts[0]).strip()
         if intro:
             sections.append(("概述与声明", intro))
@@ -140,11 +163,9 @@ def split_sections_parent_child(
         if sec_body:
             sections.append((sec_title, sec_body))
 
-    results: list[tuple[str, str, str]] = []
+    results: list[ChunkPiece] = []
     for sec_title, sec_body in sections:
         parent_text = f"【{doc_title} §{sec_title}】\n{sec_body}"
-
-        # 将章节按空行拆成语义块（段落或完整表格）
         blocks = [b.strip() for b in re.split(r"\n\s*\n", sec_body) if b.strip()]
         current_buf: list[str] = []
         current_len = 0
@@ -152,35 +173,65 @@ def split_sections_parent_child(
         def flush_buf() -> None:
             nonlocal current_buf, current_len
             if current_buf:
+                rule = "paragraph_merge" if len(current_buf) > 1 else "paragraph_single"
                 child_body = "\n\n".join(current_buf)
                 child_text = f"{doc_title} - {sec_title}\n{child_body}"
-                results.append((sec_title, child_text, parent_text))
+                results.append(
+                    ChunkPiece(
+                        section=sec_title,
+                        content=child_text,
+                        parent_content=parent_text,
+                        chunk_rule=rule,
+                        overlap_chars=0,
+                    )
+                )
                 current_buf = []
                 current_len = 0
 
         for block in blocks:
             is_table = block.lstrip().startswith("|")
             if is_table:
-                # 表格尽量保持独立完整子块；若表格过长则按行分组并始终携带表头
                 flush_buf()
                 t_lines = [ln for ln in block.splitlines() if ln.strip()]
                 if len(block) <= child_max_chars * 2 or len(t_lines) <= 4:
-                    results.append((sec_title, f"{doc_title} - {sec_title}\n{block}", parent_text))
+                    results.append(
+                        ChunkPiece(
+                            section=sec_title,
+                            content=f"{doc_title} - {sec_title}\n{block}",
+                            parent_content=parent_text,
+                            chunk_rule="table_intact",
+                            overlap_chars=0,
+                        )
+                    )
                 else:
                     header = "\n".join(t_lines[:2])
                     group: list[str] = []
+                    piece_idx = 0
                     for row in t_lines[2:]:
                         group.append(row)
                         if len(header) + sum(len(x) for x in group) >= child_max_chars:
                             tbl_chunk = header + "\n" + "\n".join(group)
                             results.append(
-                                (sec_title, f"{doc_title} - {sec_title}\n{tbl_chunk}", parent_text)
+                                ChunkPiece(
+                                    section=sec_title,
+                                    content=f"{doc_title} - {sec_title}\n{tbl_chunk}",
+                                    parent_content=parent_text,
+                                    chunk_rule="table_split_with_header",
+                                    overlap_chars=0 if piece_idx == 0 else len(header),
+                                )
                             )
+                            piece_idx += 1
                             group = []
                     if group:
                         tbl_chunk = header + "\n" + "\n".join(group)
                         results.append(
-                            (sec_title, f"{doc_title} - {sec_title}\n{tbl_chunk}", parent_text)
+                            ChunkPiece(
+                                section=sec_title,
+                                content=f"{doc_title} - {sec_title}\n{tbl_chunk}",
+                                parent_content=parent_text,
+                                chunk_rule="table_split_with_header",
+                                overlap_chars=0 if piece_idx == 0 else len(header),
+                            )
                         )
                 continue
 
@@ -204,6 +255,7 @@ class KBIngestionPipeline:
         self.gateway = gateway or get_model_gateway()
         self.qdrant = get_qdrant_client(self.settings)
         self.bm25_path = self.settings.storage_dir / "bm25_index.json"
+        self.traces_dir = self.settings.traces_dir
 
     def ensure_collection(self, vector_dim: int, recreate: bool = False) -> None:
         name = self.settings.qdrant_collection
@@ -220,11 +272,13 @@ class KBIngestionPipeline:
                     distance=qmodels.Distance.COSINE,
                 ),
             )
-            # 为高频过滤字段建 Payload 索引，提升 RBAC 与版本前置过滤速度
+            # 为高频过滤与排序字段建 Payload 索引
             for field_name, schema in [
                 ("access_level", qmodels.PayloadSchemaType.KEYWORD),
                 ("doc_id", qmodels.PayloadSchemaType.KEYWORD),
                 ("version", qmodels.PayloadSchemaType.KEYWORD),
+                ("chunk_rule", qmodels.PayloadSchemaType.KEYWORD),
+                ("chunk_index", qmodels.PayloadSchemaType.INTEGER),
                 ("is_latest", qmodels.PayloadSchemaType.BOOL),
             ]:
                 self.qdrant.create_payload_index(
@@ -284,7 +338,8 @@ class KBIngestionPipeline:
         file_path: Path,
         override_meta: Optional[dict[str, Any]] = None,
     ) -> dict[str, Any]:
-        """解析并入库单个 Markdown 或 PDF 文件，返回入库统计。"""
+        """解析、切割并入库单个 Markdown 或 PDF 文件，返回含切割明细的 Trace 数据。"""
+        t_start = time.perf_counter()
         suffix = file_path.suffix.lower()
         if suffix == ".pdf":
             body = extract_text_from_pdf(file_path)
@@ -296,12 +351,23 @@ class KBIngestionPipeline:
         if override_meta:
             meta.update({k: v for k, v in override_meta.items() if v is not None})
 
-        chunks_raw = split_sections_parent_child(body, doc_title=str(meta["title"]))
-        if not chunks_raw:
-            return {"file": file_path.name, "chunks": 0, "archived_old_chunks": 0}
+        pieces = split_sections_parent_child(
+            body=body,
+            doc_title=str(meta["title"]),
+            child_max_chars=self.settings.rag_chunk_max_chars,
+        )
+        if not pieces:
+            return {
+                "file": file_path.name,
+                "chunks": 0,
+                "archived_old_chunks": 0,
+                "chunk_details": [],
+            }
 
-        child_texts = [c[1] for c in chunks_raw]
-        vectors = self.gateway.embed_texts(child_texts)
+        t_embed = time.perf_counter()
+        vectors = self.gateway.embed_texts([p.content for p in pieces])
+        embed_ms = int((time.perf_counter() - t_embed) * 1000)
+
         self.ensure_collection(vector_dim=len(vectors[0]), recreate=False)
 
         archived_old = 0
@@ -312,37 +378,62 @@ class KBIngestionPipeline:
 
         points: list[qmodels.PointStruct] = []
         new_records: list[KBChunkRecord] = []
+        chunk_details: list[dict[str, Any]] = []
+        warnings: list[str] = []
 
-        for idx, ((section, child_text, parent_text), vec) in enumerate(
-            zip(chunks_raw, vectors)
-        ):
+        for idx, (piece, vec) in enumerate(zip(pieces, vectors)):
             chunk_uuid = str(
                 uuid.uuid5(
                     uuid.NAMESPACE_DNS,
                     f"{meta['doc_id']}:{meta['version']}:{idx}",
                 )
             )
+            c_len = len(piece.content)
+            p_len = len(piece.parent_content)
+            if c_len < self.settings.rag_chunk_min_warn_chars:
+                warnings.append(f"chunk#{idx} 偏短({c_len}字 < {self.settings.rag_chunk_min_warn_chars})")
+            elif c_len > self.settings.rag_chunk_max_warn_chars:
+                warnings.append(f"chunk#{idx} 偏长({c_len}字 > {self.settings.rag_chunk_max_warn_chars})")
+
             record = KBChunkRecord(
                 chunk_id=chunk_uuid,
+                chunk_index=idx,
+                chunk_rule=piece.chunk_rule,
+                child_chars=c_len,
+                parent_chars=p_len,
+                overlap_chars=piece.overlap_chars,
                 doc_id=str(meta["doc_id"]),
                 doc_title=str(meta["title"]),
-                section=section,
+                section=piece.section,
                 version=str(meta["version"]),
                 effective_date=str(meta["effective_date"]),
                 is_latest=bool(meta["is_latest"]),
                 access_level=str(meta["access_level"]),
                 department=str(meta["department"]),
                 source_file=file_path.name,
-                content=child_text,
-                parent_content=parent_text,
-                tokens=tokenize_zh_en(child_text),
+                content=piece.content,
+                parent_content=piece.parent_content,
+                tokens=tokenize_zh_en(piece.content),
             )
             new_records.append(record)
 
             payload = asdict(record)
-            payload.pop("tokens", None)  # Qdrant 不需要存 BM25 分词列表
+            payload.pop("tokens", None)
             points.append(
                 qmodels.PointStruct(id=chunk_uuid, vector=vec, payload=payload)
+            )
+
+            chunk_details.append(
+                {
+                    "chunk_index": idx,
+                    "chunk_id": chunk_uuid,
+                    "section": piece.section,
+                    "chunk_rule": piece.chunk_rule,
+                    "child_chars": c_len,
+                    "parent_chars": p_len,
+                    "overlap_chars": piece.overlap_chars,
+                    "preview": piece.content.replace("\n", " ")[:90],
+                }
             )
 
         self.qdrant.upsert(
@@ -367,6 +458,10 @@ class KBIngestionPipeline:
             "is_latest": meta["is_latest"],
             "chunks": len(new_records),
             "archived_old_chunks": archived_old,
+            "embed_ms": embed_ms,
+            "total_ms": int((time.perf_counter() - t_start) * 1000),
+            "warnings": warnings,
+            "chunk_details": chunk_details,
         }
 
     def ingest_directory(
@@ -374,7 +469,8 @@ class KBIngestionPipeline:
         docs_dir: Optional[Path] = None,
         recreate: bool = True,
     ) -> list[dict[str, Any]]:
-        """批量重建整个知识库目录（先入旧版再入新版，验证版本治理）。"""
+        """批量重建知识库目录，并自动输出落盘版「入库切割 Trace 报告」。"""
+        t_all = time.perf_counter()
         target_dir = docs_dir or self.settings.kb_docs_dir
         files = sorted(
             [p for p in target_dir.iterdir() if p.suffix.lower() in {".md", ".pdf"}]
@@ -385,13 +481,56 @@ class KBIngestionPipeline:
             if self.bm25_path.exists():
                 self.bm25_path.unlink()
 
-        summary = []
+        summary: list[dict[str, Any]] = []
         for path in files:
             summary.append(self.ingest_file(path))
+
+        # 聚合统计并保存 Ingestion Trace 报告
+        all_details = [c for item in summary for c in item.get("chunk_details", [])]
+        char_lens = [c["child_chars"] for c in all_details]
+        rule_counts: dict[str, int] = {}
+        for c in all_details:
+            rule_counts[c["chunk_rule"]] = rule_counts.get(c["chunk_rule"], 0) + 1
+        all_warnings = [
+            f"{item['file']}: {w}"
+            for item in summary
+            for w in item.get("warnings", [])
+        ]
+
+        now = datetime.now()
+        trace_report = {
+            "trace_id": f"ingest_{now.strftime('%Y%m%d_%H%M%S')}",
+            "timestamp": now.isoformat(timespec="seconds"),
+            "config": {
+                "docs_dir": str(target_dir),
+                "qdrant_url": self.settings.qdrant_url,
+                "qdrant_collection": self.settings.qdrant_collection,
+                "embedding_model": self.settings.embedding_model,
+                "rag_chunk_max_chars": self.settings.rag_chunk_max_chars,
+                "rag_chunk_min_warn_chars": self.settings.rag_chunk_min_warn_chars,
+                "rag_chunk_max_warn_chars": self.settings.rag_chunk_max_warn_chars,
+            },
+            "stats": {
+                "total_files": len(summary),
+                "total_chunks": len(all_details),
+                "min_child_chars": min(char_lens) if char_lens else 0,
+                "avg_child_chars": round(sum(char_lens) / len(char_lens), 1) if char_lens else 0,
+                "max_child_chars": max(char_lens) if char_lens else 0,
+                "rule_counts": rule_counts,
+                "warnings": all_warnings,
+                "total_duration_ms": int((time.perf_counter() - t_all) * 1000),
+            },
+            "documents": summary,
+        }
+
+        ts_file = self.traces_dir / f"{trace_report['trace_id']}.json"
+        latest_file = self.traces_dir / "ingest_latest.json"
+        payload_text = json.dumps(trace_report, ensure_ascii=False, indent=2)
+        ts_file.write_text(payload_text, encoding="utf-8")
+        latest_file.write_text(payload_text, encoding="utf-8")
         return summary
 
     def list_documents(self) -> list[dict[str, Any]]:
-        """聚合返回已入库文档的元数据清单（版本、密级、切片数、是否最新）。"""
         records = self._load_bm25_records()
         grouped: dict[tuple[str, str], dict[str, Any]] = {}
         for rec in records:
@@ -414,17 +553,56 @@ class KBIngestionPipeline:
             key=lambda d: (d["access_level"], d["doc_id"], not d["is_latest"]),
         )
 
+    def list_chunks(
+        self,
+        doc_id: Optional[str] = None,
+        version: Optional[str] = None,
+    ) -> list[dict[str, Any]]:
+        """按文档顺序（chunk_index 升序）返回切片明细，解决 Qdrant 随机 UUID 乱序查看痛点。"""
+        records = self._load_bm25_records()
+        items = []
+        for rec in records:
+            if doc_id and rec["doc_id"] != doc_id:
+                continue
+            if version and rec["version"] != version:
+                continue
+            clean = {k: v for k, v in rec.items() if k != "tokens"}
+            items.append(clean)
+        items.sort(key=lambda x: (x["source_file"], x["version"], x.get("chunk_index", 0)))
+        return items
+
+    def get_latest_ingest_trace(self) -> Optional[dict[str, Any]]:
+        latest_file = self.traces_dir / "ingest_latest.json"
+        if not latest_file.exists():
+            return None
+        return json.loads(latest_file.read_text(encoding="utf-8"))
+
 
 if __name__ == "__main__":
     pipeline = KBIngestionPipeline()
     results = pipeline.ingest_directory(recreate=True)
-    print("知识库全量入库完成：")
-    total_chunks = 0
+    trace = pipeline.get_latest_ingest_trace() or {}
+    stats = trace.get("stats", {})
+
+    print("知识库全量入库完成（已生成切割 Trace 报告：storage/traces/ingest_latest.json）：")
     for item in results:
-        total_chunks += item["chunks"]
         print(
-            f"  - [{item['access_level']}] {item['file']} | "
-            f"version={item['version']} is_latest={item['is_latest']} | "
-            f"chunks={item['chunks']} archived_old={item['archived_old_chunks']}"
+            f"\n  [{item['access_level']}] {item['file']} | v={item['version']} "
+            f"is_latest={item['is_latest']} | chunks={item['chunks']} | {item['total_ms']}ms"
         )
-    print(f"合计入库切片数：{total_chunks}")
+        for ch in item["chunk_details"]:
+            print(
+                f"    #{ch['chunk_index']:02d} [{ch['chunk_rule']:<23}] "
+                f"child={ch['child_chars']:>3}字 parent={ch['parent_chars']:>3}字 "
+                f"overlap={ch['overlap_chars']} | §{ch['section']}"
+            )
+
+    print(
+        f"\n汇总统计：文件={stats.get('total_files')} 切片={stats.get('total_chunks')} | "
+        f"字数分布 min={stats.get('min_child_chars')} avg={stats.get('avg_child_chars')} "
+        f"max={stats.get('max_child_chars')} | 规则分布={stats.get('rule_counts')}"
+    )
+    if stats.get("warnings"):
+        print("健康度告警：", stats["warnings"])
+    else:
+        print("健康度告警：无（全部切片均在健康字数区间内）")
